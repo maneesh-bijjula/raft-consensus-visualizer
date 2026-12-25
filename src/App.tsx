@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Camera,
   CheckCircle2,
   Github,
+  History,
   Layers,
   Pause,
   Play,
   RotateCcw,
+  Search,
   Send,
   ShieldCheck,
   Skull,
@@ -16,29 +19,43 @@ import {
 import { ClusterCanvas } from './components/ClusterCanvas';
 import { LogPanel } from './components/LogPanel';
 import {
+  compactLeaderLog,
   createInitialCluster,
   setNetworkPartition,
   stepCluster,
   submitClientWrite,
+  submitLinearizableRead,
+  toggleLink,
   toggleNodeAlive,
 } from './engine/raft';
-import type { ScenarioId } from './engine/types';
+import type { ClusterSize, ClusterState, ScenarioId } from './engine/types';
 
 const SCENARIOS: { id: ScenarioId; label: string }[] = [
   { id: 'normal', label: 'Normal Replication' },
   { id: 'leader-crash', label: 'Leader Crash & Failover' },
   { id: 'split-brain', label: 'Split-Brain Partition [2 | 3]' },
+  { id: 'split-vote', label: 'Split Vote (Tied Election)' },
 ];
 
 const SAMPLE_KEYS = ['x', 'y', 'z', 'count', 'user', 'rate', 'mode'];
+const MAX_HISTORY = 80;
 
 export default function App() {
+  const [clusterSize, setClusterSize] = useState<ClusterSize>(5);
   const [scenario, setScenario] = useState<ScenarioId>('normal');
-  const [cluster, setCluster] = useState(() => createInitialCluster('normal', 1337));
+  const [liveCluster, setLiveCluster] = useState<ClusterState>(() =>
+    createInitialCluster('normal', 1337, 5),
+  );
+  // Flight-recorder snapshots for time-travel scrubbing.
+  const [history, setHistory] = useState<ClusterState[]>(() => [liveCluster]);
+  const [scrubIndex, setScrubIndex] = useState<number | null>(null); // null = LIVE
+  const tickCounterRef = useRef(0);
+
   const [selectedNodeId, setSelectedNodeId] = useState('N1');
   const [running, setRunning] = useState(true);
   const [speed, setSpeed] = useState(1);
   const [cmdInput, setCmdInput] = useState('SET x=42');
+  const [readKey, setReadKey] = useState('a');
   const [targetId, setTargetId] = useState<string>('auto');
   const [writeSeq, setWriteSeq] = useState(1);
   const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
@@ -47,31 +64,65 @@ export default function App() {
     setToast({ ok, text });
     window.setTimeout(() => {
       setToast((cur) => (cur?.text === text ? null : cur));
-    }, 2600);
+    }, 2800);
+  }, []);
+
+  const recordState = useCallback((next: ClusterState, force = false) => {
+    setLiveCluster(next);
+    if (force || tickCounterRef.current % 6 === 0) {
+      setHistory((prev) => [...prev.slice(-(MAX_HISTORY - 1)), next]);
+    }
   }, []);
 
   useEffect(() => {
-    if (!running) return;
+    if (!running || scrubIndex !== null) return;
     const tickMs = 50;
     const interval = window.setInterval(() => {
-      setCluster((prev) => stepCluster(prev, tickMs * speed));
+      tickCounterRef.current += 1;
+      setLiveCluster((prev) => {
+        const next = stepCluster(prev, tickMs * speed);
+        if (tickCounterRef.current % 6 === 0) {
+          setHistory((h) => [...h.slice(-(MAX_HISTORY - 1)), next]);
+        }
+        return next;
+      });
     }, tickMs);
     return () => window.clearInterval(interval);
-  }, [running, speed]);
+  }, [running, speed, scrubIndex]);
 
-  const loadScenario = (id: ScenarioId) => {
+  const displayedCluster =
+    scrubIndex !== null ? (history[scrubIndex] ?? liveCluster) : liveCluster;
+
+  const isScrubbing = scrubIndex !== null;
+
+  const loadScenario = (id: ScenarioId, size: ClusterSize = clusterSize) => {
+    const fresh = createInitialCluster(id, 1337 + Math.floor(Math.random() * 1000), size, {
+      autoNoOp: liveCluster.autoNoOp,
+      packetDropPct: liveCluster.packetDropPct,
+      rpcLatencyMs: liveCluster.rpcLatencyMs,
+    });
     setScenario(id);
-    setCluster(createInitialCluster(id, 1337 + Math.floor(Math.random() * 1000)));
+    setClusterSize(size);
+    setLiveCluster(fresh);
+    setHistory([fresh]);
+    setScrubIndex(null);
+    tickCounterRef.current = 0;
     setSelectedNodeId('N1');
+    setTargetId('auto');
     setRunning(true);
+  };
+
+  const ensureLive = () => {
+    if (scrubIndex !== null) setScrubIndex(null);
   };
 
   const handleWrite = (e?: React.FormEvent) => {
     e?.preventDefault();
     const cmd = cmdInput.trim();
     if (!cmd) return;
-    const res = submitClientWrite(cluster, cmd, targetId === 'auto' ? undefined : targetId);
-    setCluster(res.state);
+    ensureLive();
+    const res = submitClientWrite(liveCluster, cmd, targetId === 'auto' ? undefined : targetId);
+    recordState(res.state, true);
     showToast(res.ok, res.message);
     if (res.ok) {
       const nextKey = SAMPLE_KEYS[writeSeq % SAMPLE_KEYS.length];
@@ -80,27 +131,57 @@ export default function App() {
     }
   };
 
+  const handleRead = () => {
+    ensureLive();
+    const res = submitLinearizableRead(
+      liveCluster,
+      readKey,
+      targetId === 'auto' ? undefined : targetId,
+    );
+    recordState(res.state, true);
+    showToast(res.ok, res.message);
+  };
+
+  const handleCompact = () => {
+    ensureLive();
+    const res = compactLeaderLog(
+      liveCluster,
+      targetId === 'auto' ? undefined : targetId,
+    );
+    recordState(res.state, true);
+    showToast(res.ok, res.message);
+  };
+
   const handleKillLeader = () => {
-    const leader = cluster.nodes.find((n) => n.alive && n.role === 'leader');
+    ensureLive();
+    const leader = liveCluster.nodes.find((n) => n.alive && n.role === 'leader');
     if (!leader) {
       showToast(false, 'No alive leader to kill.');
       return;
     }
-    setCluster((prev) => toggleNodeAlive(prev, leader.id));
+    recordState(toggleNodeAlive(liveCluster, leader.id), true);
     showToast(true, `Crashed leader ${leader.id}`);
   };
 
-  const selectedNode = cluster.nodes.find((n) => n.id === selectedNodeId) ?? cluster.nodes[0];
+  const handleToggleLink = (a: string, b: string) => {
+    ensureLive();
+    recordState(toggleLink(liveCluster, a, b), true);
+    const severed = !liveCluster.severedLinks.includes(a < b ? `${a}|${b}` : `${b}|${a}`);
+    showToast(true, severed ? `Severed link ${a} ✕ ${b}` : `Healed link ${a} ↔ ${b}`);
+  };
+
+  const selectedNode =
+    displayedCluster.nodes.find((n) => n.id === selectedNodeId) ?? displayedCluster.nodes[0];
   const allInvariantsOk =
-    cluster.invariants.electionSafety &&
-    cluster.invariants.logMatching &&
-    cluster.invariants.stateMachineSafety;
+    displayedCluster.invariants.electionSafety &&
+    displayedCluster.invariants.logMatching &&
+    displayedCluster.invariants.stateMachineSafety;
 
   return (
     <div className="flex min-h-screen w-full flex-col bg-slate-950 text-slate-100 xl:h-screen xl:overflow-hidden">
       {/* TopBar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-950/95 px-4 py-2.5 backdrop-blur">
-        <div className="flex items-center gap-3">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-950/95 px-4 py-2 backdrop-blur">
+        <div className="flex items-center gap-2.5">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-emerald-500 to-sky-500 shadow-lg shadow-emerald-500/20">
             <Layers className="h-4 w-4 text-white" />
           </div>
@@ -109,12 +190,30 @@ export default function App() {
               Raft Consensus Visualizer
             </h1>
             <p className="hidden text-[10.5px] text-slate-400 sm:block">
-              Interactive Leader Election, Replication &amp; Network Partition Lab
+              Elections, Snapshots, Linearizable Reads &amp; Partition Lab
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Cluster size switcher */}
+          <div className="flex items-center rounded-lg border border-slate-800 bg-slate-900 p-0.5 text-[10.5px]">
+            {([3, 5, 7] as ClusterSize[]).map((sz) => (
+              <button
+                key={sz}
+                onClick={() => loadScenario(scenario, sz)}
+                className={`rounded px-2 py-1 font-mono font-semibold transition ${
+                  clusterSize === sz
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+                title={`Switch to ${sz}-node cluster`}
+              >
+                {sz}N
+              </button>
+            ))}
+          </div>
+
           <select
             aria-label="Scenario"
             value={scenario}
@@ -130,18 +229,28 @@ export default function App() {
 
           <div className="flex items-center rounded-lg border border-slate-800 bg-slate-900 p-0.5">
             <button
-              onClick={() => setRunning((r) => !r)}
+              onClick={() => {
+                setScrubIndex(null);
+                setRunning((r) => !r);
+              }}
               className={`flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition ${
-                running
+                running && !isScrubbing
                   ? 'bg-emerald-500/15 text-emerald-300'
                   : 'bg-amber-500/15 text-amber-300'
               }`}
               title={running ? 'Pause simulation' : 'Resume simulation'}
             >
-              {running ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              {running && !isScrubbing ? (
+                <Pause className="h-3.5 w-3.5" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
             </button>
             <button
-              onClick={() => setCluster((prev) => stepCluster(prev, 250))}
+              onClick={() => {
+                ensureLive();
+                recordState(stepCluster(liveCluster, 250), true);
+              }}
               className="rounded px-1.5 py-1 text-slate-300 hover:bg-slate-800 hover:text-white"
               title="Step forward 250ms"
             >
@@ -184,107 +293,202 @@ export default function App() {
       {/* Main 3-column workspace */}
       <div className="flex min-h-0 flex-1 flex-col xl:flex-row">
         {/* Left Control Panel */}
-        <aside className="flex w-full shrink-0 flex-col gap-3 overflow-y-auto border-b border-slate-800/90 bg-slate-950/90 p-3.5 xl:w-72 xl:border-b-0 xl:border-r">
-          {/* Client Write */}
+        <aside className="flex w-full shrink-0 flex-col gap-2.5 overflow-y-auto border-b border-slate-800/90 bg-slate-950/90 p-3 xl:w-72 xl:border-b-0 xl:border-r">
+          {/* Client Write + ReadIndex */}
           <form
             onSubmit={handleWrite}
-            className="rounded-xl border border-slate-800 bg-slate-900/50 p-3"
+            className="rounded-xl border border-slate-800 bg-slate-900/50 p-2.5"
           >
-            <h2 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-sky-400">
-              Client Write
+            <h2 className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-sky-400">
+              Client Requests
             </h2>
-            <input
-              value={cmdInput}
-              onChange={(e) => setCmdInput(e.target.value)}
-              placeholder="SET key=value"
-              className="mb-2 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white outline-none focus:border-sky-500"
-            />
-            <div className="mb-2 flex items-center gap-1.5">
-              <label className="text-[10.5px] text-slate-400">Target:</label>
+            <div className="mb-1.5 flex items-center gap-1.5">
+              <label className="text-[10px] text-slate-400">Target:</label>
               <select
                 value={targetId}
                 onChange={(e) => setTargetId(e.target.value)}
-                className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-200 outline-none"
+                className="flex-1 rounded border border-slate-700 bg-slate-950 px-1.5 py-1 font-mono text-[10.5px] text-slate-200 outline-none"
               >
                 <option value="auto">Auto (Active Leader)</option>
-                {cluster.nodes.map((n) => (
+                {liveCluster.nodes.map((n) => (
                   <option key={n.id} value={n.id}>
                     {n.id} ({n.alive ? n.role : 'offline'})
                   </option>
                 ))}
               </select>
             </div>
-            <button
-              type="submit"
-              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-sky-600 py-1.5 text-xs font-semibold text-white transition hover:bg-sky-500"
-            >
-              <Send className="h-3.5 w-3.5" />
-              Append Entry
-            </button>
+            <div className="mb-1.5 flex gap-1.5">
+              <input
+                value={cmdInput}
+                onChange={(e) => setCmdInput(e.target.value)}
+                placeholder="SET key=val"
+                className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-white outline-none focus:border-sky-500"
+              />
+              <button
+                type="submit"
+                className="flex shrink-0 items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-sky-500"
+              >
+                <Send className="h-3 w-3" />
+                Write
+              </button>
+            </div>
+            <div className="flex gap-1.5">
+              <input
+                value={readKey}
+                onChange={(e) => setReadKey(e.target.value)}
+                placeholder="key"
+                className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-white outline-none focus:border-cyan-500"
+              />
+              <button
+                type="button"
+                onClick={handleRead}
+                className="flex shrink-0 items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 transition hover:bg-cyan-500/25"
+                title="Linearizable ReadIndex GET confirmed by majority quorum"
+              >
+                <Search className="h-3 w-3" />
+                GET
+              </button>
+            </div>
           </form>
 
-          {/* Chaos Controls */}
-          <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-3">
-            <h2 className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-rose-400">
-              Chaos Controls
+          {/* Chaos & Snapshots */}
+          <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-2.5">
+            <h2 className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-rose-400">
+              Chaos &amp; Maintenance
             </h2>
             <div className="space-y-1.5">
               <button
-                onClick={() => setCluster((prev) => setNetworkPartition(prev, !prev.partitioned))}
-                className={`flex w-full items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-xs font-medium transition ${
-                  cluster.partitioned
+                onClick={() => {
+                  ensureLive();
+                  recordState(setNetworkPartition(liveCluster, !liveCluster.partitioned), true);
+                }}
+                className={`flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11.5px] font-medium transition ${
+                  liveCluster.partitioned
                     ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
                     : 'border-rose-500/30 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20'
                 }`}
               >
                 <Split className="h-3.5 w-3.5 shrink-0" />
-                {cluster.partitioned ? 'Heal Network Partition' : 'Partition [2 | 3]'}
+                {liveCluster.partitioned ? 'Heal Network Partition' : 'Partition Cluster'}
               </button>
 
               <button
                 onClick={handleKillLeader}
-                className="flex w-full items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-2 text-left text-xs font-medium text-amber-300 transition hover:bg-amber-500/20"
+                className="flex w-full items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-left text-[11.5px] font-medium text-amber-300 transition hover:bg-amber-500/20"
               >
                 <Skull className="h-3.5 w-3.5 shrink-0" />
                 Kill Current Leader
               </button>
 
               <button
-                onClick={() => setCluster((prev) => toggleNodeAlive(prev, selectedNode.id))}
-                className="flex w-full items-center justify-between rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-2 text-xs font-medium text-slate-200 transition hover:border-slate-500"
+                onClick={handleCompact}
+                className="flex w-full items-center gap-2 rounded-lg border border-purple-500/35 bg-purple-500/10 px-2.5 py-1.5 text-left text-[11.5px] font-medium text-purple-200 transition hover:bg-purple-500/20"
+                title="Compact committed leader log into a snapshot (triggers InstallSnapshot for lagging followers)"
               >
-                <span>{selectedNode.alive ? `Crash ${selectedNode.id}` : `Restart ${selectedNode.id}`}</span>
+                <Camera className="h-3.5 w-3.5 shrink-0" />
+                Compact Log (Snapshot)
+              </button>
+
+              <button
+                onClick={() => {
+                  ensureLive();
+                  recordState(toggleNodeAlive(liveCluster, selectedNode.id), true);
+                }}
+                className="flex w-full items-center justify-between rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-[11.5px] font-medium text-slate-200 transition hover:border-slate-500"
+              >
+                <span>
+                  {selectedNode.alive ? `Crash ${selectedNode.id}` : `Restart ${selectedNode.id}`}
+                </span>
                 <span className="font-mono text-[10px] text-slate-400">{selectedNode.role}</span>
               </button>
+            </div>
+
+            {/* Network sliders */}
+            <div className="mt-2.5 space-y-2 border-t border-slate-800 pt-2">
+              <div>
+                <div className="mb-0.5 flex justify-between text-[10px] text-slate-300">
+                  <span>Packet Drop %</span>
+                  <span className="font-mono text-rose-300">
+                    {Math.round(liveCluster.packetDropPct * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={0.4}
+                  step={0.05}
+                  value={liveCluster.packetDropPct}
+                  onChange={(e) =>
+                    setLiveCluster((prev) => ({
+                      ...prev,
+                      packetDropPct: parseFloat(e.target.value),
+                    }))
+                  }
+                  className="h-1 w-full cursor-pointer appearance-none rounded-full bg-slate-700 accent-rose-500"
+                />
+              </div>
+
+              <div>
+                <div className="mb-0.5 flex justify-between text-[10px] text-slate-300">
+                  <span>RPC Latency</span>
+                  <span className="font-mono text-sky-300">{liveCluster.rpcLatencyMs} ms</span>
+                </div>
+                <input
+                  type="range"
+                  min={250}
+                  max={1100}
+                  step={50}
+                  value={liveCluster.rpcLatencyMs}
+                  onChange={(e) =>
+                    setLiveCluster((prev) => ({
+                      ...prev,
+                      rpcLatencyMs: parseInt(e.target.value, 10),
+                    }))
+                  }
+                  className="h-1 w-full cursor-pointer appearance-none rounded-full bg-slate-700 accent-sky-500"
+                />
+              </div>
+
+              <label className="flex cursor-pointer items-center justify-between text-[10.5px] text-slate-300">
+                <span>Leader NOOP on election</span>
+                <input
+                  type="checkbox"
+                  checked={liveCluster.autoNoOp}
+                  onChange={(e) =>
+                    setLiveCluster((prev) => ({ ...prev, autoNoOp: e.target.checked }))
+                  }
+                  className="h-3.5 w-3.5 accent-emerald-500"
+                />
+              </label>
             </div>
           </div>
 
           {/* Live Safety Invariants */}
           <div
-            className={`rounded-xl border p-3 ${
+            className={`rounded-xl border p-2.5 ${
               allInvariantsOk
                 ? 'border-emerald-500/30 bg-emerald-500/5'
                 : 'border-rose-500/50 bg-rose-500/10'
             }`}
           >
-            <h2 className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
+            <h2 className="mb-1.5 flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-emerald-300">
               <ShieldCheck className="h-3.5 w-3.5" />
               Safety Invariants
             </h2>
-            <div className="space-y-1.5 text-[11px]">
+            <div className="space-y-1 text-[10.5px]">
               {[
-                { label: 'Election Safety', ok: cluster.invariants.electionSafety },
-                { label: 'Log Matching', ok: cluster.invariants.logMatching },
-                { label: 'State Machine Safety', ok: cluster.invariants.stateMachineSafety },
+                { label: 'Election Safety', ok: displayedCluster.invariants.electionSafety },
+                { label: 'Log Matching', ok: displayedCluster.invariants.logMatching },
+                { label: 'State Machine Safety', ok: displayedCluster.invariants.stateMachineSafety },
               ].map((item) => (
                 <div key={item.label} className="flex items-center justify-between">
                   <span className="text-slate-300">{item.label}</span>
                   {item.ok ? (
-                    <span className="flex items-center gap-1 font-mono text-[10px] text-emerald-400">
+                    <span className="flex items-center gap-1 font-mono text-[9.5px] text-emerald-400">
                       <CheckCircle2 className="h-3 w-3" /> OK
                     </span>
                   ) : (
-                    <span className="flex items-center gap-1 font-mono text-[10px] text-rose-400">
+                    <span className="flex items-center gap-1 font-mono text-[9.5px] text-rose-400">
                       <XCircle className="h-3 w-3" /> FAIL
                     </span>
                   )}
@@ -293,46 +497,81 @@ export default function App() {
             </div>
           </div>
 
-          {/* Compact stats */}
-          <div className="mt-auto grid grid-cols-2 gap-1.5">
-            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-2">
-              <div className="text-[10px] text-slate-400">Committed</div>
-              <div className="font-mono text-sm font-bold text-white">
-                {cluster.totalWritesCommitted}
+          {/* Compact counters */}
+          <div className="mt-auto grid grid-cols-3 gap-1">
+            <div className="rounded-lg border border-slate-800 bg-slate-900/60 px-2 py-1.5">
+              <div className="text-[9px] text-slate-400">Commits</div>
+              <div className="font-mono text-xs font-bold text-white">
+                {displayedCluster.totalWritesCommitted}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-2">
-              <div className="text-[10px] text-slate-400">Elections</div>
-              <div className="font-mono text-sm font-bold text-amber-300">
-                {cluster.totalElections}
+            <div className="rounded-lg border border-slate-800 bg-slate-900/60 px-2 py-1.5">
+              <div className="text-[9px] text-slate-400">Elections</div>
+              <div className="font-mono text-xs font-bold text-amber-300">
+                {displayedCluster.totalElections}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-900/60 px-2 py-1.5">
+              <div className="text-[9px] text-slate-400">Drops</div>
+              <div className="font-mono text-xs font-bold text-rose-300">
+                {displayedCluster.totalPacketsDropped}
               </div>
             </div>
           </div>
         </aside>
 
-        {/* Center Canvas */}
-        <main className="relative flex min-h-[380px] min-w-0 flex-1 p-3">
-          {toast && (
-            <div
-              className={`pointer-events-none absolute left-1/2 top-5 z-20 -translate-x-1/2 rounded-lg border px-3 py-1.5 text-xs font-medium shadow-xl backdrop-blur ${
-                toast.ok
-                  ? 'border-emerald-500/40 bg-emerald-950/90 text-emerald-200'
-                  : 'border-rose-500/40 bg-rose-950/90 text-rose-200'
+        {/* Center Canvas + Time-Travel Flight Recorder */}
+        <main className="flex min-h-[420px] min-w-0 flex-1 flex-col gap-2 p-3">
+          <div className="min-h-0 flex-1">
+            <ClusterCanvas
+              cluster={displayedCluster}
+              selectedNodeId={selectedNode.id}
+              onSelectNode={setSelectedNodeId}
+              onToggleLink={handleToggleLink}
+              toast={toast}
+            />
+          </div>
+
+          {/* Time-Travel Flight Recorder Scrubber */}
+          <div className="flex shrink-0 items-center gap-2.5 rounded-xl border border-slate-800/90 bg-slate-900/70 px-3 py-1.5">
+            <div className="flex shrink-0 items-center gap-1.5 text-[10.5px] font-semibold text-slate-300">
+              <History className="h-3.5 w-3.5 text-sky-400" />
+              <span className="hidden sm:inline">Timeline</span>
+            </div>
+            <input
+              type="range"
+              aria-label="Simulation timeline scrubber"
+              min={0}
+              max={Math.max(0, history.length - 1)}
+              value={scrubIndex ?? Math.max(0, history.length - 1)}
+              onChange={(e) => {
+                setRunning(false);
+                setScrubIndex(parseInt(e.target.value, 10));
+              }}
+              className="h-1.5 flex-1 cursor-pointer appearance-none rounded-full bg-slate-700 accent-sky-500"
+            />
+            <span className="shrink-0 font-mono text-[10px] text-slate-400">
+              {(displayedCluster.timeMs / 1000).toFixed(1)}s
+            </span>
+            <button
+              onClick={() => {
+                setScrubIndex(null);
+                setRunning(true);
+              }}
+              className={`shrink-0 rounded-md px-2 py-0.5 font-mono text-[10px] font-bold transition ${
+                isScrubbing
+                  ? 'bg-sky-600 text-white hover:bg-sky-500'
+                  : 'bg-emerald-500/20 text-emerald-300'
               }`}
             >
-              {toast.text}
-            </div>
-          )}
-          <ClusterCanvas
-            cluster={cluster}
-            selectedNodeId={selectedNode.id}
-            onSelectNode={setSelectedNodeId}
-          />
+              {isScrubbing ? 'JUMP LIVE' : 'LIVE'}
+            </button>
+          </div>
         </main>
 
         {/* Right Log / State Machine / Event Panel */}
         <LogPanel
-          cluster={cluster}
+          cluster={displayedCluster}
           selectedNode={selectedNode}
           onSelectNode={setSelectedNodeId}
         />
