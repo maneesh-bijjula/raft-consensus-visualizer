@@ -1,0 +1,40 @@
+{
+  "name": "raft-consensus-visualizer",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Interactive Raft distributed consensus visualizer and network-partition lab simulating leader elections, log replication, split-brain quorums, and stale-leader recovery in the browser.",
+  "license": "MIT",
+  "author": "Maneesh Bijjula",
+  "homepage": "https://maneesh-bijjula.github.io/raft-consensus-visualizer/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/maneesh-bijjula/raft-consensus-visualizer.git"
+  },
+  "bugs": {
+    "url": "https://github.com/maneesh-bijjula/raft-consensus-visualizer/issues"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/react": "^19.1.5",
+    "@types/react-dom": "^19.1.5",
+    "@vitejs/plugin-react": "^4.4.1",
+    "tailwindcss": "^4.1.7",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.4"
+  }
+}
