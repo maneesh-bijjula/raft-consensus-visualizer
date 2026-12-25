@@ -34,3 +34,7 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #475569;
 }
+
+g[role='button']:focus-visible .raft-focus-ring {
+  opacity: 0.95;
+}

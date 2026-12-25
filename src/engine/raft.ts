@@ -87,14 +87,17 @@ function applyCommitted(node: RaftNode): void {
 
 function stepDown(state: ClusterState, node: RaftNode, newTerm: number): void {
   const wasLeader = node.role === 'leader';
-  node.currentTerm = newTerm;
+  const termAdvanced = newTerm > node.currentTerm;
+  if (termAdvanced) {
+    node.currentTerm = newTerm;
+    node.votedFor = null;
+  }
   node.role = 'follower';
-  node.votedFor = null;
   node.votesReceived = [];
   node.electionTimeoutMs = randomElectionTimeout(state);
   node.electionTimerMs = node.electionTimeoutMs;
   if (wasLeader) {
-    pushEvent(state, 'election', `${node.id} stepped down to Follower (term ${newTerm})`);
+    pushEvent(state, 'election', `${node.id} stepped down to Follower (term ${node.currentTerm})`);
   }
 }
 
@@ -377,18 +380,31 @@ export function verifyInvariants(state: ClusterState): InvariantReport {
     }
   }
 
-  // 2. Log Matching: matching (index, term) implies identical command and prefix.
+  // 2. Log Matching: matching (index, term) implies identical command AND identical prefix.
   let logMatching = true;
-  for (let i = 0; i < state.nodes.length; i++) {
-    for (let j = i + 1; j < state.nodes.length; j++) {
+  for (let i = 0; i < state.nodes.length && logMatching; i++) {
+    for (let j = i + 1; j < state.nodes.length && logMatching; j++) {
       const a = state.nodes[i].log;
       const b = state.nodes[j].log;
       const minLen = Math.min(a.length, b.length);
       for (let k = 0; k < minLen; k++) {
-        if (a[k].term === b[k].term && a[k].command !== b[k].command) {
+        if (a[k].term !== b[k].term) continue;
+        if (a[k].command !== b[k].command) {
           logMatching = false;
-          details.push(`Log mismatch at index ${k + 1} term ${a[k].term}`);
+          details.push(`Log command mismatch at index ${k + 1} term ${a[k].term}`);
+          break;
         }
+        // Raft Log Matching Property: all preceding entries must also match.
+        for (let p = 0; p < k; p++) {
+          if (a[p].term !== b[p].term || a[p].command !== b[p].command) {
+            logMatching = false;
+            details.push(
+              `Log prefix divergence before matching index ${k + 1} term ${a[k].term} (diff at index ${p + 1})`,
+            );
+            break;
+          }
+        }
+        if (!logMatching) break;
       }
     }
   }

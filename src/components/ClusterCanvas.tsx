@@ -263,9 +263,29 @@ export function ClusterCanvas({ cluster, selectedNodeId, onSelectNode }: Cluster
               <g
                 key={node.id}
                 transform={`translate(${pos.x}, ${pos.y})`}
+                role="button"
+                tabIndex={0}
+                aria-pressed={selected}
+                aria-label={`Inspect node ${node.id}, ${node.alive ? node.role : 'offline'}, term ${node.currentTerm}, commit index ${node.commitIndex}`}
                 onClick={() => onSelectNode(node.id)}
-                className="cursor-pointer"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelectNode(node.id);
+                  }
+                }}
+                className="cursor-pointer outline-none focus-visible:opacity-100"
               >
+                {/* Keyboard focus ring */}
+                <circle
+                  r={NODE_R + 17}
+                  fill="none"
+                  stroke="#38bdf8"
+                  strokeWidth="2"
+                  opacity="0"
+                  className="raft-focus-ring pointer-events-none transition-opacity"
+                />
+
                 {/* Selection ring */}
                 {selected && (
                   <circle

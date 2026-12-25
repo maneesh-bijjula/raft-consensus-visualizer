@@ -103,4 +103,62 @@ describe('Raft consensus engine', () => {
       expect(state.invariants.stateMachineSafety).toBe(true);
     }
   });
+
+  it('preserves votedFor when a candidate steps down due to AppendEntries in the same term', () => {
+    const state = createInitialCluster('normal', 123);
+    const n2 = state.nodes.find((n) => n.id === 'N2')!;
+    const n3 = state.nodes.find((n) => n.id === 'N3')!;
+    n2.role = 'candidate';
+    n2.currentTerm = 2;
+    n2.votedFor = 'N2';
+    n2.votesReceived = ['N2'];
+    n3.role = 'leader';
+    n3.currentTerm = 2;
+    n3.votedFor = 'N3';
+    state.messages.push({
+      id: 'ae-same-term',
+      kind: 'AppendEntries',
+      from: 'N3',
+      to: 'N2',
+      term: 2,
+      progress: 0.99,
+      durationMs: 100,
+      isHeartbeat: true,
+      payload: {
+        term: 2,
+        leaderId: 'N3',
+        prevLogIndex: 2,
+        prevLogTerm: 1,
+        entries: [],
+        leaderCommit: 2,
+      },
+    });
+
+    const next = stepCluster(state, 50);
+    const n2After = next.nodes.find((n) => n.id === 'N2')!;
+    expect(n2After.role).toBe('follower');
+    expect(n2After.currentTerm).toBe(2);
+    expect(n2After.votedFor).toBe('N2');
+  });
+
+  it('detects full log prefix divergence in verifyInvariants for matching index/term pairs', () => {
+    const state = createInitialCluster('normal', 5);
+    const n1 = state.nodes[0];
+    const n2 = state.nodes[1];
+    // Divergent entry at index 2, but matching index 3 & term 3!
+    n1.log = [
+      { index: 1, term: 1, command: 'SET a=1' },
+      { index: 2, term: 1, command: 'SET b=2' },
+      { index: 3, term: 3, command: 'SET c=3' },
+    ];
+    n2.log = [
+      { index: 1, term: 1, command: 'SET a=1' },
+      { index: 2, term: 2, command: 'SET b=999' },
+      { index: 3, term: 3, command: 'SET c=3' },
+    ];
+
+    const report = verifyInvariants(state);
+    expect(report.logMatching).toBe(false);
+    expect(report.details.some((d) => d.includes('prefix divergence'))).toBe(true);
+  });
 });
