@@ -1,4 +1,5 @@
 import { ScrollText, Terminal } from 'lucide-react';
+import { getLogEntry, lastLogInfo } from '../engine/raft';
 import type { ClusterState, RaftNode } from '../engine/types';
 
 const TERM_COLORS = [
@@ -22,11 +23,12 @@ interface LogPanelProps {
 }
 
 export function LogPanel({ cluster, selectedNode, onSelectNode }: LogPanelProps) {
-  const maxLogLen = Math.max(4, ...cluster.nodes.map((n) => n.log.length));
-  const indices = Array.from({ length: maxLogLen }, (_, i) => i + 1);
+  const maxIdx = Math.max(4, ...cluster.nodes.map((n) => lastLogInfo(n).index));
+  const minShown = Math.max(1, maxIdx - 6);
+  const indices = Array.from({ length: maxIdx - minShown + 1 }, (_, i) => minShown + i);
 
   return (
-    <aside className="flex w-full shrink-0 flex-col gap-3 overflow-y-auto border-l border-slate-800/90 bg-slate-950/90 p-3.5 xl:w-96">
+    <aside className="flex w-full shrink-0 flex-col gap-3 overflow-y-auto border-l border-slate-800/90 bg-slate-950/90 p-3.5 xl:w-[400px]">
       {/* Replicated Log Matrix */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-3">
         <div className="mb-2 flex items-center justify-between">
@@ -43,7 +45,7 @@ export function LogPanel({ cluster, selectedNode, onSelectNode }: LogPanelProps)
               <div key={node.id} className="flex items-center gap-1.5">
                 <button
                   onClick={() => onSelectNode(node.id)}
-                  className={`w-10 shrink-0 rounded px-1 py-1 text-left font-mono text-[10.5px] font-bold transition ${
+                  className={`w-9 shrink-0 rounded px-1 py-1 text-left font-mono text-[10.5px] font-bold transition ${
                     node.id === selectedNode.id
                       ? 'bg-slate-700 text-white'
                       : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
@@ -51,14 +53,34 @@ export function LogPanel({ cluster, selectedNode, onSelectNode }: LogPanelProps)
                 >
                   {node.id}
                 </button>
+
+                {node.snapshotIndex > 0 && (
+                  <div
+                    title={`Compacted snapshot through index #${node.snapshotIndex} (Term ${node.snapshotTerm})`}
+                    className="flex h-7 shrink-0 items-center rounded border border-purple-500/50 bg-purple-500/20 px-1.5 font-mono text-[8.5px] font-bold text-purple-200"
+                  >
+                    S#{node.snapshotIndex}
+                  </div>
+                )}
+
                 <div className="flex gap-1">
                   {indices.map((idx) => {
-                    const entry = node.log[idx - 1];
+                    if (idx <= node.snapshotIndex) {
+                      return (
+                        <div
+                          key={idx}
+                          className="flex h-7 w-14 items-center justify-center rounded border border-purple-500/20 bg-purple-950/25 font-mono text-[8px] text-purple-400/70"
+                        >
+                          snap
+                        </div>
+                      );
+                    }
+                    const entry = getLogEntry(node, idx);
                     if (!entry) {
                       return (
                         <div
                           key={idx}
-                          className="flex h-7 w-12 items-center justify-center rounded border border-slate-800/70 bg-slate-950/50 font-mono text-[9px] text-slate-700"
+                          className="flex h-7 w-14 items-center justify-center rounded border border-slate-800/70 bg-slate-950/50 font-mono text-[9px] text-slate-700"
                         >
                           #{idx}
                         </div>
@@ -71,12 +93,12 @@ export function LogPanel({ cluster, selectedNode, onSelectNode }: LogPanelProps)
                         title={`#${entry.index} (Term ${entry.term}): ${entry.command} — ${
                           committed ? 'COMMITTED' : 'UNCOMMITTED'
                         }`}
-                        className={`flex h-7 w-12 flex-col items-center justify-center rounded border px-0.5 font-mono leading-tight ${termClass(
+                        className={`flex h-7 w-14 flex-col items-center justify-center rounded border px-1 font-mono leading-tight ${termClass(
                           entry.term,
                           committed,
                         )}`}
                       >
-                        <span className="text-[9px] font-bold">T{entry.term}</span>
+                        <span className="text-[8.5px] font-bold">T{entry.term}</span>
                         <span className="w-full truncate text-center text-[7.5px] opacity-90">
                           {entry.command.replace(/^SET\s+/i, '')}
                         </span>
@@ -97,7 +119,7 @@ export function LogPanel({ cluster, selectedNode, onSelectNode }: LogPanelProps)
             {selectedNode.id} State Machine
           </h3>
           <span className="font-mono text-[10px] text-slate-400">
-            votedFor: {selectedNode.votedFor ?? '—'}
+            vote: {selectedNode.votedFor ?? '—'} · snap: #{selectedNode.snapshotIndex}
           </span>
         </div>
         {Object.keys(selectedNode.stateMachine).length === 0 ? (
@@ -117,7 +139,7 @@ export function LogPanel({ cluster, selectedNode, onSelectNode }: LogPanelProps)
       </div>
 
       {/* Event Feed */}
-      <div className="flex min-h-[180px] flex-1 flex-col rounded-xl border border-slate-800 bg-slate-900/50 p-3">
+      <div className="flex min-h-[160px] flex-1 flex-col rounded-xl border border-slate-800 bg-slate-900/50 p-3">
         <h3 className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-300">
           <Terminal className="h-3.5 w-3.5 text-emerald-400" />
           Cluster Event Log
@@ -131,12 +153,14 @@ export function LogPanel({ cluster, selectedNode, onSelectNode }: LogPanelProps)
                   ? 'text-emerald-300'
                   : ev.category === 'election'
                     ? 'text-amber-300'
-                    : 'text-sky-300';
+                    : ev.category === 'snapshot'
+                      ? 'text-purple-300'
+                      : ev.category === 'read'
+                        ? 'text-cyan-300'
+                        : 'text-sky-300';
             return (
               <div key={ev.id} className="leading-snug text-slate-300">
-                <span className="mr-1.5 text-slate-500">
-                  {(ev.timeMs / 1000).toFixed(1)}s
-                </span>
+                <span className="mr-1.5 text-slate-500">{(ev.timeMs / 1000).toFixed(1)}s</span>
                 <span className={color}>{ev.message}</span>
               </div>
             );
