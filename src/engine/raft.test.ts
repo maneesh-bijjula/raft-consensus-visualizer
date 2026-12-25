@@ -192,4 +192,57 @@ describe('Raft consensus engine v2', () => {
     expect(report.logMatching).toBe(false);
     expect(report.details.some((d) => d.includes('prefix divergence'))).toBe(true);
   });
+
+  it('replays preserved committed log suffix after installing a snapshot', () => {
+    const state = createInitialCluster('normal', 33);
+    const n1 = state.nodes[0];
+    const n2 = state.nodes[1];
+    n2.log = [
+      { index: 1, term: 1, command: 'SET a=1' },
+      { index: 2, term: 1, command: 'SET b=2' },
+      { index: 3, term: 1, command: 'SET c=3' },
+      { index: 4, term: 1, command: 'SET d=4' },
+    ];
+    n2.commitIndex = 4;
+    n2.lastApplied = 4;
+    n2.stateMachine = { a: '1', b: '2', c: '3', d: '4' };
+
+    state.messages.push({
+      id: 'snap-suffix',
+      kind: 'InstallSnapshot',
+      from: n1.id,
+      to: n2.id,
+      term: 1,
+      progress: 0.99,
+      durationMs: 100,
+      payload: {
+        term: 1,
+        leaderId: n1.id,
+        lastIncludedIndex: 2,
+        lastIncludedTerm: 1,
+        data: { a: '1', b: '2' },
+      },
+    });
+
+    const next = stepCluster(state, 50);
+    const n2After = next.nodes.find((n) => n.id === 'N2')!;
+    expect(n2After.snapshotIndex).toBe(2);
+    expect(n2After.lastApplied).toBe(4);
+    expect(n2After.stateMachine.c).toBe('3');
+    expect(n2After.stateMachine.d).toBe('4');
+  });
+
+  it('detects snapshot boundary term mismatches in verifyInvariants', () => {
+    const state = createInitialCluster('normal', 44);
+    state.nodes[0].snapshotIndex = 2;
+    state.nodes[0].snapshotTerm = 1;
+    state.nodes[0].log = [{ index: 3, term: 3, command: 'SET x=1' }];
+    state.nodes[1].snapshotIndex = 2;
+    state.nodes[1].snapshotTerm = 2;
+    state.nodes[1].log = [{ index: 3, term: 3, command: 'SET x=1' }];
+
+    const report = verifyInvariants(state);
+    expect(report.logMatching).toBe(false);
+    expect(report.stateMachineSafety).toBe(false);
+  });
 });

@@ -326,15 +326,17 @@ function handleMessage(state: ClusterState, msg: RpcMessage): void {
       const matchingExisting = getLogEntry(target, args.lastIncludedIndex);
       if (matchingExisting && matchingExisting.term === args.lastIncludedTerm) {
         target.log = target.log.filter((e) => e.index > args.lastIncludedIndex);
+        target.commitIndex = Math.max(target.commitIndex, args.lastIncludedIndex);
       } else {
         target.log = [];
+        target.commitIndex = args.lastIncludedIndex;
       }
       target.snapshotIndex = args.lastIncludedIndex;
       target.snapshotTerm = args.lastIncludedTerm;
       target.snapshotState = { ...args.data };
       target.stateMachine = { ...args.data };
-      target.commitIndex = Math.max(target.commitIndex, args.lastIncludedIndex);
-      target.lastApplied = Math.max(target.lastApplied, args.lastIncludedIndex);
+      // Reset lastApplied to the snapshot boundary so any preserved committed suffix is replayed.
+      target.lastApplied = args.lastIncludedIndex;
       applyCommitted(target);
       pushEvent(
         state,
@@ -541,12 +543,26 @@ export function verifyInvariants(state: ClusterState): InvariantReport {
     }
   }
 
-  // 2. Log Matching: matching (index, term) implies identical command AND identical overlapping prefix.
+  // 2. Log Matching: compare snapshot boundaries AND matching (index, term) full overlapping prefixes.
   let logMatching = true;
   for (let i = 0; i < state.nodes.length && logMatching; i++) {
     for (let j = i + 1; j < state.nodes.length && logMatching; j++) {
       const a = state.nodes[i];
       const b = state.nodes[j];
+
+      // Compare matching snapshot boundaries directly.
+      if (
+        a.snapshotIndex > 0 &&
+        a.snapshotIndex === b.snapshotIndex &&
+        a.snapshotTerm !== b.snapshotTerm
+      ) {
+        logMatching = false;
+        details.push(
+          `Snapshot term mismatch at index ${a.snapshotIndex}: ${a.id}(T${a.snapshotTerm}) vs ${b.id}(T${b.snapshotTerm})`,
+        );
+        break;
+      }
+
       const start = Math.max(a.snapshotIndex, b.snapshotIndex) + 1;
       const end = Math.min(lastLogInfo(a).index, lastLogInfo(b).index);
       for (let idx = start; idx <= end; idx++) {
@@ -557,6 +573,19 @@ export function verifyInvariants(state: ClusterState): InvariantReport {
           logMatching = false;
           details.push(`Log command mismatch at index ${idx} term ${ea.term}`);
           break;
+        }
+        // Check snapshot boundary consistency when one node compacted further than the other.
+        const boundary = Math.max(a.snapshotIndex, b.snapshotIndex);
+        if (boundary > 0 && a.snapshotIndex !== b.snapshotIndex) {
+          const snapTermA = logTermAt(a, boundary);
+          const snapTermB = logTermAt(b, boundary);
+          if (snapTermA > 0 && snapTermB > 0 && snapTermA !== snapTermB) {
+            logMatching = false;
+            details.push(
+              `Snapshot boundary mismatch at index ${boundary} before matching index ${idx} term ${ea.term}`,
+            );
+            break;
+          }
         }
         for (let p = start; p < idx; p++) {
           const pa = getLogEntry(a, p);
@@ -574,13 +603,32 @@ export function verifyInvariants(state: ClusterState): InvariantReport {
     }
   }
 
-  // 3. State Machine Safety: no two nodes commit different entries at the same overlapping index.
+  // 3. State Machine Safety: no two nodes commit different entries at the same index (including snapshot boundary).
   let stateMachineSafety = true;
+  const committedTermByIdx = new Map<number, number>();
   const committedByIdx = new Map<number, LogEntry>();
   for (const node of state.nodes) {
+    if (node.snapshotIndex > 0) {
+      const existingTerm = committedTermByIdx.get(node.snapshotIndex);
+      if (existingTerm !== undefined && existingTerm !== node.snapshotTerm) {
+        stateMachineSafety = false;
+        details.push(
+          `Divergent committed snapshot term at index ${node.snapshotIndex}`,
+        );
+      } else {
+        committedTermByIdx.set(node.snapshotIndex, node.snapshotTerm);
+      }
+    }
     for (let idx = node.snapshotIndex + 1; idx <= node.commitIndex; idx++) {
       const entry = getLogEntry(node, idx);
       if (!entry) continue;
+      const existingTerm = committedTermByIdx.get(idx);
+      if (existingTerm !== undefined && existingTerm !== entry.term) {
+        stateMachineSafety = false;
+        details.push(`Divergent committed term at index ${idx}`);
+      } else {
+        committedTermByIdx.set(idx, entry.term);
+      }
       const existing = committedByIdx.get(idx);
       if (existing && (existing.term !== entry.term || existing.command !== entry.command)) {
         stateMachineSafety = false;

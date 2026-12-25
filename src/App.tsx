@@ -108,6 +108,7 @@ export default function App() {
     setScrubIndex(null);
     tickCounterRef.current = 0;
     setSelectedNodeId('N1');
+    setTargetId('auto');
     setRunning(true);
   };
 

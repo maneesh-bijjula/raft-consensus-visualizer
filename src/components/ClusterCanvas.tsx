@@ -250,8 +250,22 @@ export function ClusterCanvas({
             return (
               <g
                 key={`${a.id}-${b.id}`}
+                role="button"
+                tabIndex={0}
+                aria-pressed={severed}
+                aria-label={
+                  severed
+                    ? `Heal network link between ${a.id} and ${b.id}`
+                    : `Sever network link between ${a.id} and ${b.id}`
+                }
                 onClick={() => onToggleLink(a.id, b.id)}
-                className="group cursor-pointer"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onToggleLink(a.id, b.id);
+                  }
+                }}
+                className="group cursor-pointer outline-none"
               >
                 <title>
                   {severed
@@ -274,7 +288,7 @@ export function ClusterCanvas({
                   }
                   strokeWidth={severed ? 2 : 1.4}
                   strokeDasharray={blocked ? '4 6' : undefined}
-                  className="transition group-hover:stroke-amber-400"
+                  className="transition group-hover:stroke-amber-400 group-focus-visible:stroke-sky-400"
                 />
                 {severed && (
                   <g transform={`translate(${mx}, ${my})`}>
