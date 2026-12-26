@@ -4,7 +4,7 @@ An interactive 3 / 5 / 7-node Raft distributed consensus simulator and network-p
 
 **[Open Live Demo →](https://maneesh-bijjula.github.io/raft-consensus-visualizer/)**
 
-![Raft Consensus Visualizer showing a healed split-brain recovery with converged replicated logs and live safety invariants](docs/screenshots/cluster.png)
+![Raft Consensus Visualizer showing a 5-node cluster, replicated logs, state machine, timeline scrubber, and live safety invariants](docs/screenshots/cluster.png)
 
 ## Key Features
 
